@@ -52,6 +52,26 @@ namespace IMCodec
         using MapStringListPlugin = std::map<string_type, ListPluginID>;
         MapStringListPlugin fMapPlugins;
 
+        PluginID GetEncoderPlugin(const string_type& extension)
+        {
+            const auto found = fMapPlugins.find(LLUtils::StringUtility::ToLower(extension));
+            PluginID result{};
+            if (found != fMapPlugins.end())
+            {
+                for (const auto& pluginId : found->second)
+                {
+                    PluginProperties properties;
+                    if (fImageCodec.GetPluginInfo(pluginId, properties) == ImageResult::Success &&
+                        (properties.capabilities & CodecCapabilities::Encode) == CodecCapabilities::Encode)
+                    {
+                        result = pluginId;
+                        break;
+                    }
+                }
+            }
+            return result;
+        }
+
       public:
 
         ImageLoader()
@@ -180,20 +200,30 @@ namespace IMCodec
 
         ImageResult Encode(const ImageSharedPtr image, const string_type& extension, LLUtils::Buffer& encoded)
         {
-            auto choosenPlugin = GetFirstPlugin(LLUtils::StringUtility::ToLower(extension));
+            return Encode(image, extension, Parameters{}, encoded);
+        }
 
-            if (choosenPlugin != PluginID{})
-            {
-                Parameters encoderParameters;
+        ImageResult GetEncoderParameters(const string_type& extension, ListParameterDescriptors& parameters)
+        {
+            const auto pluginId = GetEncoderPlugin(extension);
+            return pluginId != PluginID{} ? fImageCodec.GetEncoderParameters(pluginId, parameters)
+                                          : ImageResult::NotImplemented;
+        }
 
-                ListParameterDescriptors parametersDescriptors;
-
-                return fImageCodec.Encode(image, choosenPlugin, encoderParameters, encoded);
-            }
-            return ImageResult::NotImplemented;
+        ImageResult Encode(const ImageSharedPtr& image, const string_type& extension, const Parameters& parameters,
+                           LLUtils::Buffer& encoded)
+        {
+            const auto pluginId = GetEncoderPlugin(extension);
+            return pluginId != PluginID{} ? fImageCodec.Encode(image, pluginId, parameters, encoded)
+                                          : ImageResult::NotImplemented;
         }
 
         ImageResult Encode(const ImageSharedPtr image, const string_type& filePath)
+        {
+            return Encode(image, filePath, Parameters{});
+        }
+
+        ImageResult Encode(const ImageSharedPtr& image, const string_type& filePath, const Parameters& parameters)
         {
             string_type extension = LLUtils::StringUtility::ToLower(
                 std::filesystem::path(filePath).extension().string<char_type>());
@@ -203,7 +233,7 @@ namespace IMCodec
                 sv = sv.substr(1);
 
             LLUtils::Buffer encodedBuffer;
-            ImageResult result = Encode(image, sv.data(), encodedBuffer);
+            ImageResult result = Encode(image, sv.data(), parameters, encodedBuffer);
             if (result == ImageResult::Success)
                 LLUtils::File::WriteAllBytes(filePath, encodedBuffer.size(), encodedBuffer.data());
 

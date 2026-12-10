@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -423,6 +425,46 @@ TEST_CASE("PNG encoding respects source row pitch and preserves output on reject
     }
 }
 
+TEST_CASE("PNG exposes its compression level through the image loader", "[PNG][EncoderParameters]")
+{
+    using namespace IMCodec;
+    ImageLoader loader;
+    ListParameterDescriptors descriptors;
+    REQUIRE(loader.GetEncoderParameters(LLUTILS_TEXT("png"), descriptors) == ImageResult::Success);
+    REQUIRE(descriptors.size() == 3);
+    CHECK(descriptors[0].name == LLUTILS_TEXT("compression_level"));
+    CHECK(descriptors[0].type == LLUTILS_TEXT("integer"));
+    CHECK(descriptors[0].defaultValue == LLUTILS_TEXT("6"));
+    CHECK(descriptors[0].min == LLUTILS_TEXT("0"));
+    CHECK(descriptors[0].max == LLUTILS_TEXT("9"));
+    CHECK(descriptors[1].name == LLUTILS_TEXT("filter"));
+    CHECK(descriptors[1].advanced);
+    CHECK(descriptors[2].name == LLUTILS_TEXT("interlaced"));
+    CHECK(descriptors[2].advanced);
+
+    const Bytes pixels{17, 33, 99, 0, 101, 127, 201, 129};
+    ImageSharedPtr image;
+    REQUIRE(Decode(Png(8, 6, pixels), image) == ImageResult::Success);
+    Parameters parameters;
+    parameters.SetCustom(LLUTILS_TEXT("compression_level"), 9);
+    parameters.SetCustom(LLUTILS_TEXT("filter"), string_type(LLUTILS_TEXT("paeth")));
+    LLUtils::Buffer encoded;
+    REQUIRE(loader.Encode(image, LLUTILS_TEXT("png"), parameters, encoded) == ImageResult::Success);
+    parameters.SetCustom(LLUTILS_TEXT("interlaced"), true);
+    REQUIRE(loader.Encode(image, LLUTILS_TEXT("png"), parameters, encoded) == ImageResult::Success);
+    CHECK(encoded.data()[28] == std::byte{1});
+    ImageSharedPtr decoded;
+    REQUIRE(loader.Decode(encoded.data(), encoded.size(), ImageLoadFlags::None, {}, LLUTILS_TEXT("png"),
+                          PluginTraverseMode::NoTraverse, decoded) == ImageResult::Success);
+    CheckBytes(decoded, pixels);
+
+    const auto previous = encoded.Clone();
+    parameters.SetCustom(LLUTILS_TEXT("compression_level"), 10);
+    CHECK(loader.Encode(image, LLUTILS_TEXT("png"), parameters, encoded) == ImageResult::BadParameters);
+    REQUIRE(encoded.size() == previous.size());
+    CHECK(std::memcmp(encoded.data(), previous.data(), previous.size()) == 0);
+}
+
 TEST_CASE("PNG loader routes PNG and APNG through the migrated codec", "[PNG][ImageCompatibility]")
 {
     using namespace IMCodec;
@@ -677,8 +719,10 @@ TEST_CASE("PNG rejects incompatible or invalid color information without replaci
     info.alphaMode = ColorInfo::AlphaMode::Premultiplied;
     checkRejected(ImageResult::FormatNotSupported);
     info = original;
-    for (double gamma :
-         {0.0, -1.0, 1e-12, 1e20, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    const std::array invalidGammaValues{0.0, -1.0, 1e-12, 1e20,
+                                        std::bit_cast<double>(uint64_t{0x7ff0000000000000}),
+                                        std::bit_cast<double>(uint64_t{0x7ff8000000000000})};
+    for (double gamma : invalidGammaValues)
     {
         info.gamma = gamma;
         checkRejected(ImageResult::BadParameters);

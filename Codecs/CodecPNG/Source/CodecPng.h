@@ -204,9 +204,16 @@ namespace IMCodec
         {
             if (colorInfo.gamma)
             {
-                constexpr double gammaScale = 100000;
-                const auto gamma            = std::round(*colorInfo.gamma * gammaScale);
-                if (!std::isfinite(gamma) || gamma < 1 || gamma > std::numeric_limits<png_fixed_point>::max())
+                constexpr double gammaScale     = 100000;
+                constexpr uint64_t exponentMask = 0x7ff0000000000000;
+                constexpr double maximumInput   = std::numeric_limits<double>::max() / gammaScale;
+                const double inputGamma         = *colorInfo.gamma;
+                // Fast-math can fold std::isfinite to true; inspect the exponent before scaling and bound overflow.
+                if ((std::bit_cast<uint64_t>(inputGamma) & exponentMask) == exponentMask ||
+                    inputGamma < -maximumInput || inputGamma > maximumInput)
+                    png_error(state.png, "Invalid PNG gamma");
+                const auto gamma = std::round(inputGamma * gammaScale);
+                if (gamma < 1 || gamma > std::numeric_limits<png_fixed_point>::max())
                     png_error(state.png, "Invalid PNG gamma");
                 png_set_gAMA_fixed(state.png, state.info, static_cast<png_fixed_point>(gamma));
             }
@@ -455,11 +462,48 @@ namespace IMCodec
             }
         }
 
-        ImageResult Encode(const ImageSharedPtr& image, [[maybe_unused]] const Parameters& params,
+        ImageResult Encode(const ImageSharedPtr& image, const Parameters& params,
                            LLUtils::Buffer& encodedBuffer) override
         {
             if (!image || !image->GetWidth() || !image->GetHeight() || !image->GetBuffer())
                 return ImageResult::BadParameters;
+            int compressionLevel = 6;
+            int filter           = PNG_ALL_FILTERS;
+            bool interlaced      = false;
+            if (const auto* parameter = params.GetCustom(LLUTILS_TEXT("compression_level")))
+            {
+                const auto* value = std::any_cast<int>(parameter);
+                if (!value || *value < 0 || *value > 9)
+                    return ImageResult::BadParameters;
+                compressionLevel = *value;
+            }
+            if (const auto* parameter = params.GetCustom(LLUTILS_TEXT("filter")))
+            {
+                const auto* value = std::any_cast<string_type>(parameter);
+                if (!value)
+                    return ImageResult::BadParameters;
+                if (*value == LLUTILS_TEXT("adaptive"))
+                    filter = PNG_ALL_FILTERS;
+                else if (*value == LLUTILS_TEXT("none"))
+                    filter = PNG_FILTER_NONE;
+                else if (*value == LLUTILS_TEXT("sub"))
+                    filter = PNG_FILTER_SUB;
+                else if (*value == LLUTILS_TEXT("up"))
+                    filter = PNG_FILTER_UP;
+                else if (*value == LLUTILS_TEXT("average"))
+                    filter = PNG_FILTER_AVG;
+                else if (*value == LLUTILS_TEXT("paeth"))
+                    filter = PNG_FILTER_PAETH;
+                else
+                    return ImageResult::BadParameters;
+            }
+            if (const auto* parameter = params.GetCustom(LLUTILS_TEXT("interlaced")))
+            {
+                const auto* value = std::any_cast<bool>(parameter);
+                if (!value)
+                    return ImageResult::BadParameters;
+                interlaced = *value;
+            }
             const auto format = image->GetTexelFormat();
             if (format != TexelFormat::I_R8_G8_B8 && format != TexelFormat::I_R8_G8_B8_A8)
                 return ImageResult::FormatNotSupported;
@@ -494,14 +538,18 @@ namespace IMCodec
                         {
                             png_set_write_fn(state.png, &state, PngSession::Write, nullptr);
                             png_set_IHDR(state.png, state.info, image->GetWidth(), image->GetHeight(), 8,
-                                         channels == 3 ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+                                         channels == 3 ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGBA,
+                                         interlaced ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE,
                                          PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-                            png_set_compression_level(state.png, 6);
+                            png_set_compression_level(state.png, compressionLevel);
+                            png_set_filter(state.png, PNG_FILTER_TYPE_BASE, filter);
                             WriteColorInfo(state, colorInfo);
                             png_write_info(state.png, state.info);
-                            for (size_t y = 0; y < image->GetHeight(); ++y)
-                                png_write_row(state.png, reinterpret_cast<const png_byte*>(
-                                                             image->GetBuffer() + y * image->GetRowPitchInBytes()));
+                            const int passes = interlaced ? png_set_interlace_handling(state.png) : 1;
+                            for (int pass = 0; pass < passes; ++pass)
+                                for (size_t y = 0; y < image->GetHeight(); ++y)
+                                    png_write_row(state.png, reinterpret_cast<const png_byte*>(
+                                                                 image->GetBuffer() + y * image->GetRowPitchInBytes()));
                             png_write_end(state.png, state.info);
                         }))
                     return state.allocationFailed ? ImageResult::UnknownError : ImageResult::BadParameters;
@@ -516,6 +564,38 @@ namespace IMCodec
             {
                 return ImageResult::UnknownError;
             }
+        }
+
+        ImageResult GetEncoderParameters(ListParameterDescriptors& out_encodeParameters) override
+        {
+            out_encodeParameters = {
+                {LLUTILS_TEXT("compression_level"), LLUTILS_TEXT("integer"), LLUTILS_TEXT("Compression level"),
+                 LLUTILS_TEXT("Higher values usually produce smaller files but take longer to encode."),
+                 LLUTILS_TEXT("6"), LLUTILS_TEXT("0"), LLUTILS_TEXT("9")},
+                {LLUTILS_TEXT("filter"),
+                 LLUTILS_TEXT("choice"),
+                 LLUTILS_TEXT("Row filter"),
+                 LLUTILS_TEXT("Choose the PNG row filter. Adaptive tries all filters for each row."),
+                 LLUTILS_TEXT("adaptive"),
+                 {},
+                 {},
+                 {{LLUTILS_TEXT("Adaptive"), LLUTILS_TEXT("adaptive")},
+                  {LLUTILS_TEXT("None"), LLUTILS_TEXT("none")},
+                  {LLUTILS_TEXT("Sub"), LLUTILS_TEXT("sub")},
+                  {LLUTILS_TEXT("Up"), LLUTILS_TEXT("up")},
+                  {LLUTILS_TEXT("Average"), LLUTILS_TEXT("average")},
+                  {LLUTILS_TEXT("Paeth"), LLUTILS_TEXT("paeth")}},
+                 true},
+                {LLUTILS_TEXT("interlaced"),
+                 LLUTILS_TEXT("bool"),
+                 LLUTILS_TEXT("Interlaced (Adam7)"),
+                 LLUTILS_TEXT("Write the image in seven passes so it can appear progressively while loading."),
+                 LLUTILS_TEXT("false"),
+                 {},
+                 {},
+                 {},
+                 true}};
+            return ImageResult::Success;
         }
     };
 }  // namespace IMCodec
