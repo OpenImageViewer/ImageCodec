@@ -369,6 +369,14 @@ TEST_CASE("JPEG validates encoding parameters and keeps prior output on failure"
     {
         parameters.SetCustom(LLUTILS_TEXT("quality"), std::bit_cast<double>(uint64_t{0x7ff0000000000000}));
     }
+    SECTION("invalid subsampling")
+    {
+        parameters.SetCustom(LLUTILS_TEXT("subsampling"), LLUTILS_TEXT("411"));
+    }
+    SECTION("invalid progressive type")
+    {
+        parameters.SetCustom(LLUTILS_TEXT("progressive"), 1);
+    }
     const std::byte sentinel{0x42};
     LLUtils::Buffer encoded(&sentinel, 1);
     IMCodec::CodecJpeg codec;
@@ -398,6 +406,39 @@ TEST_CASE("JPEG honors numeric quality including the advertised endpoints", "[JP
     // The first luminance quantizer has known values at these quality levels.
     const int quantizer = quality <= 1 ? 255 : quality == 50 ? 16 : quality == 80 ? 6 : 1;
     CHECK(jpeg[table + 5] == quantizer);
+}
+
+TEST_CASE("JPEG exposes quality options for both filename extensions", "[JPEG][EncoderParameters]")
+{
+    IMCodec::ImageLoader loader;
+    for (const auto extension : {LLUTILS_TEXT("jpg"), LLUTILS_TEXT("jpeg")})
+    {
+        IMCodec::ListParameterDescriptors descriptors;
+        REQUIRE(loader.GetEncoderParameters(extension, descriptors) == IMCodec::ImageResult::Success);
+        REQUIRE(descriptors.size() == 3);
+        CHECK(descriptors[0].name == LLUTILS_TEXT("quality"));
+        CHECK(descriptors[0].type == LLUTILS_TEXT("double"));
+        CHECK(descriptors[1].name == LLUTILS_TEXT("subsampling"));
+        CHECK(descriptors[1].advanced);
+        CHECK(descriptors[2].name == LLUTILS_TEXT("progressive"));
+        CHECK(descriptors[2].advanced);
+    }
+}
+
+TEST_CASE("JPEG applies advanced subsampling and progressive options", "[JPEG][EncoderParameters]")
+{
+    constexpr std::array<unsigned char, 3> color = {200, 100, 50};
+    const auto image                             = MakeImage(IMCodec::TexelFormat::I_R8_G8_B8, color);
+    IMCodec::CodecJpeg codec;
+    IMCodec::Parameters parameters;
+    parameters.SetCustom(LLUTILS_TEXT("subsampling"), IMCodec::string_type(LLUTILS_TEXT("420")));
+    parameters.SetCustom(LLUTILS_TEXT("progressive"), true);
+    LLUtils::Buffer encoded;
+    REQUIRE(codec.Encode(image, parameters, encoded) == IMCodec::ImageResult::Success);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(encoded.data());
+    const JpegBytes jpeg(bytes, bytes + encoded.size());
+    const size_t frame = FindMarker(jpeg, 0xc2);
+    CHECK(jpeg[frame + 11] == 0x22);
 }
 
 TEST_CASE("JPEG preserves complete ICC bytes for every supported source color space", "[JPEG][CMYK]")

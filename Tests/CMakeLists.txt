@@ -47,8 +47,16 @@ if(IMCODEC_BUILD_CODEC_PNG AND IMCODEC_BUILD_IMAGE_UTIL)
 	list(APPEND testLibraries CodecPNG ImageUtil)
 endif()
 
+if(IMCODEC_BUILD_CODEC_WEBP)
+	list(APPEND testSources TestWebPCodec.cpp)
+	list(APPEND testLibraries CodecWebP)
+endif()
+
 if(testSources)
 	add_executable(tests_imagecodec ${testSources})
+	if(IMCODEC_BUILD_CODEC_WEBP)
+		target_include_directories(tests_imagecodec PRIVATE "${PROJECT_SOURCE_DIR}/External/libwebp/src")
+	endif()
 	target_link_libraries(tests_imagecodec PRIVATE Catch2::Catch2WithMain ${testLibraries})
 	target_compile_definitions(tests_imagecodec PRIVATE
 		"IMCODEC_TEST_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")

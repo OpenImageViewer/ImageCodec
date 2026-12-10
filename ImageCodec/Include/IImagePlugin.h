@@ -1,5 +1,7 @@
 #pragma once
 #include <string>
+#include <utility>
+#include <vector>
 #include <LLUtils/EnumClassBitwise.h>
 #include <LLUtils/Exception.h>
 #include "ImageCommon.h"
@@ -62,6 +64,9 @@ namespace IMCodec
         string_type defaultValue;
         string_type min;
         string_type max;
+        // Choice labels and stable values used to build a matching editor control.
+        std::vector<std::pair<string_type, string_type>> choices;
+        bool advanced = false;
     };
 
     using ListParameterDescriptors = std::vector<ParameterDescriptor>;

@@ -321,10 +321,37 @@ namespace IMCodec
                                     "[JPEG] Encode quality must be finite and in 0..100: result={}({})");
             // Preserve the advertised 0..100 range. TurboJPEG's minimum is 1.
             const int jpegQuality = std::max(1, static_cast<int>(quality));
-            const int subsampling = pixelFormat == TJPF_GRAY ? TJSAMP_GRAY : TJSAMP_444;
+            int subsampling       = TJSAMP_444;
+            if (const auto* parameter = params.GetCustom(LLUTILS_TEXT("subsampling")))
+            {
+                const auto* value = std::any_cast<string_type>(parameter);
+                if (!value)
+                    return ReportResult(LogLevel::Warning, ImageResult::BadParameters,
+                                        "[JPEG] Encode subsampling must be a supported choice: result={}({})");
+                if (*value == LLUTILS_TEXT("444"))
+                    subsampling = TJSAMP_444;
+                else if (*value == LLUTILS_TEXT("422"))
+                    subsampling = TJSAMP_422;
+                else if (*value == LLUTILS_TEXT("420"))
+                    subsampling = TJSAMP_420;
+                else
+                    return ReportResult(LogLevel::Warning, ImageResult::BadParameters,
+                                        "[JPEG] Encode subsampling must be 4:4:4, 4:2:2, or 4:2:0: result={}({})");
+            }
+            if (pixelFormat == TJPF_GRAY)
+                subsampling = TJSAMP_GRAY;
+            bool progressive = false;
+            if (const auto* parameter = params.GetCustom(LLUTILS_TEXT("progressive")))
+            {
+                const auto* value = std::any_cast<bool>(parameter);
+                if (!value)
+                    return ReportResult(LogLevel::Warning, ImageResult::BadParameters,
+                                        "[JPEG] Encode progressive must be boolean: result={}({})");
+                progressive = *value;
+            }
             LL_LOG(Category(), LogLevel::Trace,
-                   "[JPEG] Encode begin: {}x{}, pixelFormat={}, pitch={}, quality={}, subsampling={}", width, height,
-                   pixelFormat, rowPitch, jpegQuality, subsampling);
+                   "[JPEG] Encode begin: {}x{}, pixelFormat={}, pitch={}, quality={}, subsampling={}, progressive={}",
+                   width, height, pixelFormat, rowPitch, jpegQuality, subsampling, progressive);
 
             JpegHandle handle(tj3Init(TJINIT_COMPRESS), tj3Destroy);
             if (!handle)
@@ -333,6 +360,8 @@ namespace IMCodec
                 return ReportJpegError(handle.get(), "encode/tj3Set(QUALITY)", ImageResult::UnknownError, status);
             if (const int status = tj3Set(handle.get(), TJPARAM_SUBSAMP, subsampling); status != 0)
                 return ReportJpegError(handle.get(), "encode/tj3Set(SUBSAMP)", ImageResult::UnknownError, status);
+            if (const int status = tj3Set(handle.get(), TJPARAM_PROGRESSIVE, progressive); status != 0)
+                return ReportJpegError(handle.get(), "encode/tj3Set(PROGRESSIVE)", ImageResult::UnknownError, status);
 
             // TurboJPEG allocates its output. retain ownership even when compression or the final copy fails.
             unsigned char* jpegBuffer = nullptr;
@@ -365,10 +394,29 @@ namespace IMCodec
 
         ImageResult GetEncoderParameters(ListParameterDescriptors& out_encodeParameters) override
         {
-            out_encodeParameters = {{LLUTILS_TEXT("quality"), LLUTILS_TEXT("double"),
-                                     LLUTILS_TEXT("Jpeg compression quality"),
-                                     LLUTILS_TEXT("Higher value means better quality"), LLUTILS_TEXT("80"),
-                                     LLUTILS_TEXT("0"), LLUTILS_TEXT("100")}};
+            out_encodeParameters = {{LLUTILS_TEXT("quality"), LLUTILS_TEXT("double"), LLUTILS_TEXT("JPEG quality"),
+                                     LLUTILS_TEXT("Higher values preserve more image detail."), LLUTILS_TEXT("80"),
+                                     LLUTILS_TEXT("0"), LLUTILS_TEXT("100")},
+                                    {LLUTILS_TEXT("subsampling"),
+                                     LLUTILS_TEXT("choice"),
+                                     LLUTILS_TEXT("Chroma subsampling"),
+                                     LLUTILS_TEXT("Lower subsampling preserves color detail and creates larger files."),
+                                     LLUTILS_TEXT("444"),
+                                     {},
+                                     {},
+                                     {{LLUTILS_TEXT("4:4:4 (best color detail)"), LLUTILS_TEXT("444")},
+                                      {LLUTILS_TEXT("4:2:2"), LLUTILS_TEXT("422")},
+                                      {LLUTILS_TEXT("4:2:0 (smaller files)"), LLUTILS_TEXT("420")}},
+                                     true},
+                                    {LLUTILS_TEXT("progressive"),
+                                     LLUTILS_TEXT("bool"),
+                                     LLUTILS_TEXT("Progressive JPEG"),
+                                     LLUTILS_TEXT("Load the image in successive passes, from coarse to detailed."),
+                                     LLUTILS_TEXT("false"),
+                                     {},
+                                     {},
+                                     {},
+                                     true}};
             return ImageResult::Success;
         }
     };
