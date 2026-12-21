@@ -1,0 +1,96 @@
+name: Cache build dependencies
+description: Restore external project dependencies (_deps, dependencies, FreeImageRe) for an exact CI toolchain.
+inputs:
+  workflow:
+    description: Workflow identity used to keep caches isolated.
+    required: true
+  job:
+    description: Matrix/job identity.
+    required: true
+  build-directory:
+    description: CMake binary directory containing _deps.
+    required: true
+  build-type:
+    description: CMake build configuration.
+    required: true
+  compiler:
+    description: C++ compiler command, including cross compiler when applicable.
+    required: true
+  compiler-config:
+    description: Compiler, generator, flags, and job-specific CMake configuration.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint Linux toolchain
+      if: runner.os == 'Linux'
+      id: fingerprint-linux
+      shell: sh
+      env:
+        DEP_COMPILER: ${{ inputs.compiler }}
+        DEP_CONFIG: ${{ inputs.compiler-config }}
+      run: |
+        set -eu
+        compiler_path="$(command -v "$DEP_COMPILER")"
+        {
+          printf 'runner=%s/%s image=%s/%s\n' '${{ runner.os }}' '${{ runner.arch }}' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          cat /etc/os-release
+          uname -m
+          if [ -f /etc/alpine-release ]; then apk info -v musl; else ldd --version 2>&1; fi
+          cmake --version
+          if command -v ninja >/dev/null 2>&1; then ninja --version; fi
+          printf 'compiler-path=%s\n' "$compiler_path"
+          "$compiler_path" --version
+          printf 'build-config=%s\n' "$DEP_CONFIG"
+          printf 'flags=%s|%s|%s\n' "${CFLAGS:-}" "${CXXFLAGS:-}" "${LDFLAGS:-}"
+        } > "$RUNNER_TEMP/deps-toolchain.txt"
+        hash="$(sha256sum "$RUNNER_TEMP/deps-toolchain.txt" | cut -d' ' -f1)"
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
+    - name: Fingerprint Windows toolchain
+      if: runner.os == 'Windows'
+      id: fingerprint-windows
+      shell: pwsh
+      env:
+        DEP_COMPILER: ${{ inputs.compiler }}
+        DEP_CONFIG: ${{ inputs.compiler-config }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vsPath = & $vswhere -latest -products '*' -property installationPath
+        $vsVersion = & $vswhere -latest -products '*' -property installationVersion
+        if (-not $vsPath -or -not $vsVersion) { throw 'Visual Studio installation was not found.' }
+        $devCmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
+        if ($env:DEP_COMPILER -eq 'cl') {
+          $compilerPath = (& cmd.exe /d /c "call `"$devCmd`" -arch=x64 -host_arch=x64 >nul && where.exe cl.exe 2>&1" | Select-Object -First 1).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $compilerPath)) {
+            throw "Could not locate MSVC compiler: $compilerPath"
+          }
+          $compilerInfo = (Get-Item -LiteralPath $compilerPath).VersionInfo
+          $compilerVersion = "$($compilerInfo.FileVersion)|$($compilerInfo.ProductVersion)"
+          $toolsetRoot = Split-Path (Split-Path (Split-Path (Split-Path $compilerPath -Parent) -Parent) -Parent) -Parent
+          $compilerVersion += "|toolset=$(Split-Path $toolsetRoot -Leaf)"
+        } else {
+          $compilerVersion = & cmd.exe /d /c "call `"$devCmd`" -arch=x64 -host_arch=x64 >nul && $env:DEP_COMPILER --version 2>&1"
+          if ($LASTEXITCODE -ne 0) { throw "Could not query $env:DEP_COMPILER version: $compilerVersion" }
+        }
+        $os = Get-CimInstance Win32_OperatingSystem
+        $fingerprint = @(
+          "runner=${{ runner.os }}/${{ runner.arch }} image=$env:ImageOS/$env:ImageVersion"
+          "os=$($os.Caption)|$($os.Version)|$($os.BuildNumber)"
+          "vs=$vsVersion"
+          "cmake=$((cmake --version | Select-Object -First 1))"
+          "compiler-path=$env:DEP_COMPILER"
+          ($compilerVersion -join "`n")
+          "config=$env:DEP_CONFIG"
+        ) -join "`n"
+        $bytes = [Text.Encoding]::UTF8.GetBytes($fingerprint)
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        "hash=$hash" >> $env:GITHUB_OUTPUT
+    - name: Cache external project dependencies
+      uses: actions/cache@v5
+      with:
+        path: |
+          ${{ inputs.build-directory }}/_deps/
+          ${{ inputs.build-directory }}/dependencies/
+          External/FreeImageRe/dependencies/
+        key: deps-${{ inputs.workflow }}-${{ inputs.job }}-${{ inputs.build-directory }}-${{ inputs.build-type }}-${{ hashFiles('.github/workflows/cmake-multi-platform.yml', '.github/actions/cache-deps/action.yml', 'CMakeLists.txt', 'Tests/CMakeLists.txt', '.gitmodules', 'mingw-w64-x86_64.cmake', 'External/FreeImageRe/cmake/dependency.*.cmake') }}-${{ steps.fingerprint-linux.outputs.hash || steps.fingerprint-windows.outputs.hash }}
