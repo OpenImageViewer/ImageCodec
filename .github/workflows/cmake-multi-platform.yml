@@ -52,17 +52,68 @@ jobs:
           - os: ubuntu-latest
             c_compiler: cl
 
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+
     steps:
       - uses: actions/checkout@v3
         with:
           submodules: recursive
-          fetch-depth: 1	  
+          fetch-depth: 1
+
+      - name: Cache apt packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@v5
+        with:
+          path: /var/cache/apt/archives
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/cmake-multi-platform.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-
+
+      - name: Cache chocolatey packages
+        if: runner.os == 'Windows'
+        uses: actions/cache@v5
+        with:
+          path: C:\ProgramData\chocolatey\cache
+          key: choco-${{ runner.os }}-${{ hashFiles('.github/workflows/cmake-multi-platform.yml') }}
+          restore-keys: |
+            choco-${{ runner.os }}-
 
       - name: Install MinGW (only if mingw is true)
         if: matrix.mingw == true
         run: |
           sudo apt-get update
           sudo apt-get install -y mingw-w64
+
+      - name: Install ccache
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y ccache
+
+      - name: Install ImageMagick
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y imagemagick
+
+      - name: Install ImageMagick (Windows)
+        if: runner.os == 'Windows'
+        run: choco install imagemagick --no-progress -y
+
+      - name: Cache external project dependencies
+        uses: ./.github/actions/cache-deps
+        with:
+          workflow: cmake-multi-platform
+          job: ${{ matrix.job_name }}
+          build-directory: ${{ github.workspace }}/build
+          build-type: ${{ matrix.build_type }}
+          compiler: ${{ matrix.cpp_compiler }}
+          compiler-config: ${{ matrix.c_compiler }};${{ matrix.cpp_compiler }};${{ matrix.mingw && 'MinGW-cross' || 'Native' }};${{ matrix.build_type }}
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ matrix.build_type }}-${{ matrix.c_compiler }}-${{ matrix.cpp_compiler }}-${{ hashFiles('.github/workflows/cmake-multi-platform.yml') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.build_type }}-${{ matrix.c_compiler }}-${{ matrix.cpp_compiler }}-
 
       - name: Set build directory
         id: vars
@@ -75,6 +126,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DIMCODEC_BUILD_TESTS=ON
+          ${{ matrix.cpp_compiler != 'cl' && '-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache' || '' }}
           ${{ matrix.mingw && '-DCMAKE_TOOLCHAIN_FILE=mingw-w64-x86_64.cmake' || '' }}
 
       - name: Build
@@ -91,3 +143,62 @@ jobs:
             matrix.os == 'windows-latest' && format('/{0}', matrix.build_type) || ''
           }}
         run: ./ImageLoaderExample${{ matrix.exe_suffix }}
+
+  musl:
+    name: musl (Alpine)
+    runs-on: ubuntu-latest
+
+    container:
+      image: alpine:latest
+
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+
+    steps:
+      - name: Install git (needed by checkout in container)
+        run: apk add --no-cache git
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache apk packages
+        uses: actions/cache@v5
+        with:
+          path: /var/cache/apk
+          key: apk-musl-${{ hashFiles('.github/workflows/cmake-multi-platform.yml') }}
+          restore-keys: |
+            apk-musl-
+
+      - name: Install toolchain
+        run: apk add build-base cmake ninja ccache imagemagick
+
+      - name: Cache external project dependencies
+        uses: ./.github/actions/cache-deps
+        with:
+          workflow: cmake-multi-platform
+          job: musl
+          build-directory: build-musl
+          build-type: Release
+          compiler: g++
+          compiler-config: musl;Ninja;gcc;Release
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-musl-${{ hashFiles('.github/workflows/cmake-multi-platform.yml') }}
+          restore-keys: |
+            ccache-musl-
+
+      - name: Configure CMake (musl)
+        run: >
+          cmake -G Ninja -S . -B build-musl
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DIMCODEC_BUILD_TESTS=OFF
+
+      - name: Build (musl)
+        run: cmake --build build-musl -- -j$(nproc)
